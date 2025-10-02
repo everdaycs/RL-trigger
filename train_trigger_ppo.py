@@ -23,20 +23,20 @@ from models.networks import ActorCritic, MaskedCategorical
 @dataclass
 class TrainConfig:
     # reward weights
-    w_info: float = 3.0
-    w_fail: float = 0.0
+    w_info: float = 0.0
+    w_fail: float = 3.0
     w_time: float = 0.0
     w_overlap: float = 3.0
 
     # PPO / training
     device: str = "cpu"         # "cuda" if available
-    total_updates: int = 1500
-    n_envs: int = 64
-    rollout_steps: int = 64
+    total_updates: int = 500
+    n_envs: int = 16
+    rollout_steps: int = 512
     gamma: float = 0.99
     gae_lambda: float = 0.95
     ppo_epochs: int = 4
-    minibatch_size: int = 512
+    minibatch_size: int = 64
     clip_coef: float = 0.2
     ent_coef: float = 0.01
     vf_coef: float = 0.5

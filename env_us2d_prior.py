@@ -50,12 +50,14 @@ class EnvConfig:
     map_size_m: float = 12.0                # [m] square map size
     map_res: float = 0.1                    # [m] cell resolution
     prior_known_ratio: float = 0.2        # fraction of cells to reveal as prior
-    prior_noise_flip_prob: float = 0.01     # small fraction of prior cells flipped to simulate errors
-    episode_max_steps: int = 400  # max steps per episode
-    coverage_stop: float = 0.2
+    prior_noise_flip_prob: float = 0.00     # small fraction of prior cells flipped to simulate errors
+    episode_max_steps: int = 512  # max steps per episode
+    coverage_stop: float = 0.95            # stop if coverage exceeds this
 
     # FoV rasterization
-    subrays_per_fov: int = 9                # number of sub-rays across FoV cone
+    subrays_per_fov: int = 32                # number of sub-rays across FoV cone
+    # Physical platform radius (sensor ring), meters
+    platform_radius_m: float = 0.10
 
     # (NEW) Boundary wall
     with_boundary: bool = True              # add 1-cell-thick walls around map
@@ -344,9 +346,22 @@ class US2DPriorEnv:
 
     # ---------- Sensing ----------
 
-    def _cast_cone_and_update(self, yaw_world: float) -> Tuple[float, float, float, float]:
+    def _cast_cone_and_update(self, action_idx: int, yaw_world: float) -> Tuple[float, float, float, float]:
+        """Cast cone with sensor origin offset from robot center by platform radius.
+        action_idx: which sensor (determines mounting angle in robot frame)
+        yaw_world: absolute world direction of this sensor's beam center
+        """
+        # Compute sensor origin in world frame on a circular platform of radius R
+        R = float(self.cfg.platform_radius_m)
+        base_yaw = float(self.pose[2])
+        off_ang = float(self.sensor_dirs[action_idx])
+        ox = float(self.pose[0]) + R * math.cos(base_yaw + off_ang)
+        oy = float(self.pose[1]) + R * math.sin(base_yaw + off_ang)
+
         # Delegate to sensor module which returns (info_gain, overlap, max_dist, min_dist, subrays)
-        info_gain, overlap_ratio, max_dist, min_dist, subrays = env_sensor.cast_cone(self, yaw_world, self.cfg.subrays_per_fov)
+        info_gain, overlap_ratio, max_dist, min_dist, subrays = env_sensor.cast_cone(
+            self, yaw_world, self.cfg.subrays_per_fov, sensor_origin=(ox, oy)
+        )
         # sensor.cast_cone already updates self.obs_grid as appropriate
         return info_gain, overlap_ratio, max_dist, min_dist
 
@@ -441,8 +456,8 @@ class US2DPriorEnv:
         # Sensor direction in world
         yaw_world = self.pose[2] + self.sensor_dirs[a]
 
-        # Simulate measurement over cone FoV
-        info_gain, overlap, max_dist, min_dist = self._cast_cone_and_update(yaw_world)
+        # Simulate measurement over cone FoV (use sensor-specific origin)
+        info_gain, overlap, max_dist, min_dist = self._cast_cone_and_update(a, yaw_world)
 
         # Random dropout fail (note: current design updates map regardless of fail)
         valid = 1.0
