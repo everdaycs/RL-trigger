@@ -1,0 +1,11 @@
+name: trigger
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - pip
+  - numpy>=1.23
+  - matplotlib>=3.7
+  - ffmpeg  
+  - pip:
+      - torch>=2.3,<2.6  # CPU build on macOS; pip will pick the right wheel

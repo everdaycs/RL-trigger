@@ -38,7 +38,7 @@ class EnvConfig:
     speed_of_sound: float = 343.0           # [m/s]
     base_overhead_s: float = 0.003          # [s]
     dropout_prob: float = 0.001              # random dropout
-    theta_min_deg: float = 20.0             # hard angular separation
+    theta_min_deg: float = 40.0             # hard angular separation
     dt_min_s: float = 0.02                  # hard time separation
 
     # World (continuous obstacles)
@@ -51,11 +51,11 @@ class EnvConfig:
     map_res: float = 0.1                    # [m] cell resolution
     prior_known_ratio: float = 0.2        # fraction of cells to reveal as prior
     prior_noise_flip_prob: float = 0.00     # small fraction of prior cells flipped to simulate errors
-    episode_max_steps: int = 512  # max steps per episode
+    episode_max_steps: int = 256  # max steps per episode
     coverage_stop: float = 0.95            # stop if coverage exceeds this
 
     # FoV rasterization
-    subrays_per_fov: int = 32                # number of sub-rays across FoV cone
+    subrays_per_fov: int = 128                # number of sub-rays across FoV cone
     # Physical platform radius (sensor ring), meters
     platform_radius_m: float = 0.10
 
@@ -64,7 +64,7 @@ class EnvConfig:
 
     # (NEW) Robot motion during ping time window dt (simple unicycle)
     motion_enabled: bool = True             # enable pose propagation over dt
-    v_lin_mean: float = 0.30                # mean linear velocity [m/s]
+    v_lin_mean: float = 0.50                # mean linear velocity [m/s]
     v_lin_std:  float = 0.05                # std  linear velocity [m/s]
     v_ang_mean: float = 0.0                 # mean angular velocity [rad/s]
     v_ang_std:  float = 0.20                # std  angular velocity [rad/s]
@@ -77,6 +77,12 @@ class EnvConfig:
     prior_local_radius_m: float = 3.0 # 局部先验半径（以机器人为圆心）
     # Time penalty multiplier applied when an action is masked (interference)
     masked_time_multiplier: float = 3.0
+    # Echo ringdown margin for time-gated angular masking (seconds)
+    ringdown_margin_s: float = 0.003
+    # Interference handling (Scheme A controls)
+    accept_on_interference: bool = False     # if False: skip sensing & no map update when interference triggers
+    interference_drop_prob: float = 1.0      # probability to drop (fail) when interference active
+    dt_interf_extra_ratio: float = 0.2       # extra time penalty ratio when interference active
 
 # =========================
 # ======  UTILITIES  ======
@@ -326,17 +332,11 @@ class US2DPriorEnv:
 
     def action_mask(self) -> np.ndarray:
         mask = np.ones(self.cfg.n_sensors, dtype=np.int32)
-        # time separation
+        # time separation (KEEP): only same-sensor cooldown
         for i in range(self.cfg.n_sensors):
             if (self.t_now - float(self.last_fire_t[i])) < self.cfg.dt_min_s:
                 mask[i] = 0
-        # angular separation (only relative to last action for simplicity)
-        if self.last_action >= 0:
-            ref_dir = self.sensor_dirs[self.last_action]
-            for i in range(self.cfg.n_sensors):
-                ang = abs(self._ang_diff(self.sensor_dirs[i], ref_dir))
-                if ang < self.theta_min:
-                    mask[i] = 0
+        # NOTE: No angular masking here. Angular interference is modeled in step() as penalties.
         return mask
 
     @staticmethod
@@ -453,22 +453,85 @@ class US2DPriorEnv:
             reward = (info_gain, overlap, 1.0, dt)
             return obs, reward, done, info
 
-        # Sensor direction in world
-        yaw_world = self.pose[2] + self.sensor_dirs[a]
+        # Interference decision BEFORE sensing: if within tau and angle<theta_min vs last_action
+        interf_active = False
+        drop_by_interf = False
+        fail_cause = "none"
+        if self.last_action >= 0:
+            la = int(self.last_action)
+            last_dist = float(self.last_dist[la]) if float(self.last_dist[la]) > 0.0 else float(self.cfg.max_range)
+            tau = float(self.cfg.base_overhead_s) + (2.0 * last_dist / float(self.cfg.speed_of_sound)) + float(self.cfg.ringdown_margin_s)
+            within_tau = (self.t_now - float(self.last_fire_t[la])) < tau
+            if within_tau:
+                ref_dir = self.sensor_dirs[la]
+                ang = abs(self._ang_diff(self.sensor_dirs[a], ref_dir))
+                if ang < self.theta_min:
+                    interf_active = True
+                    # decide drop with configured probability
+                    if random.random() < float(self.cfg.interference_drop_prob):
+                        drop_by_interf = True
+                        fail_cause = "interference"
 
-        # Simulate measurement over cone FoV (use sensor-specific origin)
+        # If interference triggers and we do NOT accept data: skip sensing and map update
+        if interf_active and drop_by_interf and (not self.cfg.accept_on_interference):
+            info_gain = 0.0
+            overlap = 0.0
+            valid = 0.0
+            # Use conservative time cost since no valid echo processed
+            dist_for_time = self.cfg.max_range
+            dt = self.cfg.base_overhead_s + (2.0 * dist_for_time / self.cfg.speed_of_sound) + 0.001
+            # apply extra time penalty for interference
+            dt *= (1.0 + float(self.cfg.dt_interf_extra_ratio))
+
+            self.t_now += dt
+            self.last_fire_t[a] = self.t_now
+            self.last_dist[a] = dist_for_time
+            self.last_valid[a] = 0.0
+            self.last_conf[a] = 0.0
+            self.last_action = a
+            self.step_count += 1
+
+            self._propagate_pose(dt)
+
+            done = False
+            if self.step_count >= self.cfg.episode_max_steps:
+                done = True
+            elif self.coverage() >= self.cfg.coverage_stop:
+                done = True
+
+            obs = self._get_obs()
+            info = {
+                "mask": mask,
+                "info_gain": info_gain,
+                "overlap": overlap,
+                "fail": 1.0,
+                "dt": dt,
+                "coverage": self.coverage(),
+                "interf_active": interf_active,
+                "fail_cause": fail_cause,
+            }
+            reward = (info_gain, overlap, 1.0, dt)
+            return obs, reward, done, info
+
+        # Otherwise proceed with sensing
+        yaw_world = self.pose[2] + self.sensor_dirs[a]
         info_gain, overlap, max_dist, min_dist = self._cast_cone_and_update(a, yaw_world)
 
-        # Random dropout fail (note: current design updates map regardless of fail)
+        # Base random dropout fail
         valid = 1.0
         if random.random() < self.cfg.dropout_prob:
             valid = 0.0
+            fail_cause = "dropout"
 
-        # Time cost: round-trip
-        # Use the shortest hit distance among subrays as the sensor's reported distance
-        # If no hit (min_dist == 0.0), fall back to max_range
+        # If we accept on interference and it triggered, convert to fail but keep map update
+        if interf_active and drop_by_interf and self.cfg.accept_on_interference:
+            valid = 0.0
+            fail_cause = "interference"
+        # Time cost: round-trip based on measured min_dist (or max_range)
         dist_for_time = min_dist if min_dist > 0 else self.cfg.max_range
         dt = self.cfg.base_overhead_s + (2.0 * dist_for_time / self.cfg.speed_of_sound) + 0.001
+        if interf_active and drop_by_interf:
+            dt *= (1.0 + float(self.cfg.dt_interf_extra_ratio))
         self.t_now += dt
         self.last_fire_t[a] = self.t_now
 
@@ -497,6 +560,8 @@ class US2DPriorEnv:
             "fail": 1.0 - valid,
             "dt": dt,
             "coverage": self.coverage(),
+            "interf_active": interf_active,
+            "fail_cause": fail_cause,
         }
         reward = (info_gain, overlap, 1.0 - valid, dt)
         return obs, reward, done, info
